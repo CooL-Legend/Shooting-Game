@@ -204,6 +204,7 @@ class SpaceDuel:
                      bullets=[b.copy() for b in bullets])
         return view, other
 
+    # Reward function for the games
     def step(self, yellow_action, red_action):
         """Advance the duel by up to ``REPEAT`` (5) ticks and return the result.
 
