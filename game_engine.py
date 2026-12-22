@@ -1,24 +1,31 @@
-"""Space Duel for two policies. Only NumPy is needed for training.
+"""Space Duel for two policies. The headless engine uses only the standard library.
 
     env = SpaceDuel()
     yellow, red = env.reset()
     while not env.done:
         (yellow, red), reward, done = env.step((1, True), (0, False))
 
-Actions are (move_id, fire). Both pilots see themselves on the left.
-Read env.can_fire before acting. When False, skip that pilot's fire head.
-Reward belongs to Yellow. Red receives -reward. The last observation entry
-is the remaining fraction of the 100-second match. See observe() for the rest.
-Run this file for a sample duel, or add --watch for an optional Pygame preview.
+Each pilot gets a dict. For example, yellow["agent"]["position_m"] and
+yellow["opponent"]["velocity_mps"] are pairs. yellow["bullets"] holds every
+active shot. One arena unit is one simulated metre. Positions are upper-left
+corners in world coordinates. Right is +x and down is +y for both players.
+Ship velocity is the displacement over the last decision divided by its
+duration in seconds. Total ammo includes the loaded magazine.
+
+Actions are (move_id, fire) relative to the pilot. Red receives -reward.
+Use --watch for Pygame playback and one JSON snapshot per game second.
+To log the same snapshots without a window, use SpaceDuel(log_seconds=True).
 """
 
-import numpy as np
+import json
 
 
 FPS, REPEAT = 90, 5
 ROUND_TICKS = 100 * FPS
 MAX_STEPS = ROUND_TICKS // REPEAT
 COOLDOWN, RELOAD = FPS // 2, 5 * FPS
+COOLDOWN_S, RELOAD_S = COOLDOWN / FPS, RELOAD / FPS
+BULLET_STEP = 1  # metres per physics tick
 WIDTH, HEIGHT, HUD, DIVIDER = 150, 100, 7, 1.25
 SHIP_W, SHIP_H = 5.625, 6.875
 BULLET_W, BULLET_H = 1.25, 1.875
@@ -29,13 +36,15 @@ HP, LOW_HP, MAG, RESERVE = 10, 3, 30, 60
 # Local (forward, down) displacement per tick. Preserve full speed on both axes.
 MOVES = ((0, 0), (1, 0), (-1, 0), (0, -1), (0, 1),
          (1, -1), (1, 1), (-1, -1), (-1, 1))
-OBS_DIM, N_MOVES = 28, len(MOVES)
+N_MOVES = len(MOVES)
 
 
 class Ship:
     def __init__(self, direction, x):
         self.direction = direction
-        self.x, self.y, self.vy = x, 37.5, 0.0
+        self.color = "yellow" if direction == 1 else "red"
+        self.x, self.y = x, 37.5
+        self.vx = self.vy = 0.0
         self.left = 0 if direction == 1 else (WIDTH + DIVIDER) / 2
         self.hp, self.loaded, self.reserve = HP, MAG, RESERVE
         self.next_shot = self.reload_at = 0
@@ -67,7 +76,7 @@ class Ship:
             return 0
         hits, remaining = 0, []
         for x, y in self.bullets:
-            x += self.direction
+            x += self.direction * BULLET_STEP
             if (-BULLET_W < x - target.x < SHIP_W and
                     -BULLET_H < y - target.y < SHIP_H):
                 hits += 1
@@ -76,43 +85,36 @@ class Ship:
         self.bullets = remaining
         return hits * (2 if self.hp <= LOW_HP else 1)
 
+    def snapshot(self, tick, can_fire):
+        """Return a dict snapshot of this ship's state and weapon timers.
 
-def observe(me, enemy, tick):
-    """Return a fresh float32 vector. All coordinates are local to the pilot.
+        Args:
+            tick: Current simulation tick (int, 0..ROUND_TICKS).
+            can_fire: Whether this ship can fire during the upcoming decision
+                step (bool, accounting for mid-step cooldown/reload expiry).
 
-    0:5    own x/y, enemy dx/dy, enemy vertical velocity
-    5:7    HP (self, enemy)
-    7:11   magazine and reserve (self pair, enemy pair)
-    11:15  cooldown and reload remaining (self pair, enemy pair)
-    15:27  four incoming (dx, dy, present) triples, nearest first
-    27     fraction of time remaining
-    """
-    local_x = me.x if me.direction == 1 else WIDTH - SHIP_W - me.x
-    obs = np.zeros(OBS_DIM, dtype=np.float32)
-    obs[:15] = (
-        local_x / X_RANGE, (me.y - HUD) / Y_RANGE,
-        me.direction * (enemy.x - me.x) / WIDTH, (enemy.y - me.y) / Y_RANGE, enemy.vy,
-        me.hp / HP, enemy.hp / HP,
-        me.loaded / MAG, me.reserve / RESERVE, enemy.loaded / MAG, enemy.reserve / RESERVE,
-        max(0, me.next_shot - tick) / COOLDOWN, max(0, me.reload_at - tick) / RELOAD,
-        max(0, enemy.next_shot - tick) / COOLDOWN, max(0, enemy.reload_at - tick) / RELOAD,
-    )
-    # A bullet travels at ship speed, so later shots cannot overtake earlier ones.
-    # At most four fit in the arena at a firing interval of 45 ticks.
-    i = 15
-    for x, y in enemy.bullets:
-        dx = me.direction * (x + BULLET_W / 2 - me.x - SHIP_W / 2)
-        if dx <= -(SHIP_W + BULLET_W) / 2:  # Already passed the ship.
-            continue
-        dy = y + BULLET_H / 2 - me.y - SHIP_H / 2
-        obs[i:i + 3] = (dx / WIDTH, dy / HEIGHT, 1.0)
-        i += 3
-    obs[27] = (ROUND_TICKS - tick) / ROUND_TICKS
-    return obs
+        Returns:
+            dict with world-coordinate kinematics, health/double-damage state,
+            ammo counts, and separate shooting-cooldown vs. reload timers.
+        """
+        return {
+            "color": self.color,
+            "position_m": (self.x, self.y),
+            "velocity_mps": (self.vx, self.vy),
+            "hp": self.hp,
+            "double_damage": 0 < self.hp <= LOW_HP,
+            "ammo_in_magazine": self.loaded,
+            "reserve_ammo": self.reserve,
+            "total_ammo": self.loaded + self.reserve,
+            "cooldown_remaining_s": max(0, self.next_shot - tick) / FPS,
+            "reload_remaining_s": max(0, self.reload_at - tick) / FPS,
+            "can_fire": can_fire,
+        }
 
 
 class SpaceDuel:
-    def __init__(self):
+    def __init__(self, log_seconds=False):
+        self.log_seconds = log_seconds
         self.screen = None
         self.reset()
 
