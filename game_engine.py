@@ -3,7 +3,7 @@
     env = SpaceDuel()
     yellow, red = env.reset()
     while not env.done:
-        (yellow, red), reward, done = env.step((1, True), (0, False))
+        (yellow, red), (y_reward, r_reward), done = env.step((1, True), (0, False))
 
 Each pilot gets a dict. For example, yellow["agent"]["position_m"] and
 yellow["opponent"]["velocity_mps"] are pairs. yellow["bullets"] holds every
@@ -12,7 +12,7 @@ corners in world coordinates. Right is +x and down is +y for both players.
 Ship velocity is the displacement over the last decision divided by its
 duration in seconds. Total ammo includes the loaded magazine.
 
-Actions are (move_id, fire) relative to the pilot. Red receives -reward.
+Actions are (move_id, fire) relative to the pilot. Each pilot receives its own reward.
 Use --watch for Pygame playback and one JSON snapshot per game second.
 To log the same snapshots without a window, use SpaceDuel(log_seconds=True).
 """
@@ -32,6 +32,10 @@ BULLET_W, BULLET_H = 1.25, 1.875
 X_RANGE = (WIDTH - DIVIDER) / 2 - SHIP_W
 Y_RANGE = HEIGHT - HUD - SHIP_H
 HP, LOW_HP, MAG, RESERVE = 10, 3, 30, 60
+TOTAL_AMMO = MAG + RESERVE
+REWARD_ALPHA = 1.0
+REWARD_BETA = 1.0
+REWARD_LAMBDA = 1.0 / TOTAL_AMMO
 
 # Local (forward, down) displacement per tick. Preserve full speed on both axes.
 MOVES = ((0, 0), (1, 0), (-1, 0), (0, -1), (0, 1),
@@ -216,12 +220,14 @@ class SpaceDuel:
                 format (forward moves left in world coordinates).
 
         Returns:
-            tuple: ``((yellow_obs, red_obs), yellow_reward, done)``, where
-            ``yellow_obs`` and ``red_obs`` follow ``observations()``,
-            ``yellow_reward`` is ``0.1`` per net HP dealt plus ``+1/0/-1``
-            on win/draw/loss (Red receives ``-yellow_reward``), and ``done``
-            is a bool. On termination inspect ``winner`` and ``reason``,
-            then call ``reset()``.
+            tuple: ``((yellow_obs, red_obs), (yellow_reward, red_reward), done)``,
+            where ``yellow_obs`` and ``red_obs`` follow ``observations()``,
+            each pilot's reward is
+            ``z + alpha * d_inflicted - beta * d_received - lambda * shots_fired``
+            with normalized HP damage (``hp_lost / HP``), ``alpha = beta = 1``,
+            ``lambda = 1 / 90``, and terminal reward ``z`` of ``+1/0/-1`` on
+            win/draw/loss, and ``done`` is a bool. On termination inspect
+            ``winner`` and ``reason``, then call ``reset()``.
         """
         if self.done:
             raise RuntimeError("Round finished. Call reset() before step().")
@@ -233,7 +239,9 @@ class SpaceDuel:
         y, r = self.yellow, self.red
         start = self.tick
         yx, yy, rx, ry = y.x, y.y, r.x, r.y
-        old_lead = y.hp - r.hp
+        old_y_hp, old_r_hp = y.hp, r.hp
+        old_y_ammo = y.loaded + y.reserve
+        old_r_ammo = r.loaded + r.reserve
 
         for _ in range(REPEAT):
             self.tick += 1
@@ -259,15 +267,31 @@ class SpaceDuel:
         dt = (self.tick - start) / FPS
         y.vx, y.vy = (y.x - yx) / dt, (y.y - yy) / dt
         r.vx, r.vy = (r.x - rx) / dt, (r.y - ry) / dt
+        d_to_red = (old_r_hp - r.hp) / HP
+        d_to_yellow = (old_y_hp - y.hp) / HP
+        y_shots = old_y_ammo - (y.loaded + y.reserve)
+        r_shots = old_r_ammo - (r.loaded + r.reserve)
         lead = y.hp - r.hp
-        reward = 0.1 * (lead - old_lead)  # Net HP damage this decision.
+        z_yellow = 0.0
         if self.done:
             self.winner = "yellow" if lead > 0 else "red" if lead < 0 else "draw"
-            reward += (lead > 0) - (lead < 0)
+            z_yellow = float((lead > 0) - (lead < 0))
+        y_reward = (
+            z_yellow
+            + REWARD_ALPHA * d_to_red
+            - REWARD_BETA * d_to_yellow
+            - REWARD_LAMBDA * y_shots
+        )
+        r_reward = (
+            -z_yellow
+            + REWARD_ALPHA * d_to_yellow
+            - REWARD_BETA * d_to_red
+            - REWARD_LAMBDA * r_shots
+        )
         views = self.observations()
         if self.log_seconds and self.tick // FPS > start // FPS:
             print(json.dumps(views[0]), flush=True)
-        return views, reward, self.done
+        return views, (y_reward, r_reward), self.done
 
     def render(self):
         """Optional playback at game speed. Return False if the window is closed."""
